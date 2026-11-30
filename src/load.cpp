@@ -218,6 +218,11 @@ struct HydroNodeCandidate {
     double distanceMeters;
 };
 
+struct MapNodeCandidate {
+    MapNode *mapNode;
+    double distanceMeters;
+};
+
 std::optional<HydroNodeCandidate> findClosestHydroNodeWithinRadius(
     const MapNode &mapNode,
     const std::vector<DistribHydroNode> &hydroNodes,
@@ -270,8 +275,7 @@ void assignNearbyPrimaryHydroMatches(
     const std::vector<bool> &hydroNodesUsedByExactMatches,
     std::vector<MapNode *> &primaryNodes
 ) {
-    std::vector<std::optional<size_t>> winningMapNodeIndices(hydroNodes.size());
-    std::vector<double> winningMapNodeDistances(hydroNodes.size(), std::numeric_limits<double>::infinity());
+    std::vector<std::optional<MapNodeCandidate>> winningMapNodes(hydroNodes.size());
 
     for (size_t mapNodeIndex = 0; mapNodeIndex < map.size(); ++mapNodeIndex) {
         MapNode *mapNode = map[mapNodeIndex];
@@ -285,18 +289,20 @@ void assignNearbyPrimaryHydroMatches(
             nearbyHydroMatchRadiusMeters,
             &hydroNodesUsedByExactMatches
         );
-        if (candidate && candidate->distanceMeters < winningMapNodeDistances[candidate->hydroNodeIndex]) {
-            winningMapNodeIndices[candidate->hydroNodeIndex] = mapNodeIndex;
-            winningMapNodeDistances[candidate->hydroNodeIndex] = candidate->distanceMeters;
+        if (candidate) {
+            std::optional<MapNodeCandidate> &winningMapNode = winningMapNodes[candidate->hydroNodeIndex];
+            if (!winningMapNode || candidate->distanceMeters < winningMapNode->distanceMeters) {
+                winningMapNode = MapNodeCandidate{mapNode, candidate->distanceMeters};
+            }
         }
     }
 
-    for (size_t hydroNodeIndex = 0; hydroNodeIndex < winningMapNodeIndices.size(); ++hydroNodeIndex) {
-        if (!winningMapNodeIndices[hydroNodeIndex]) {
+    for (size_t hydroNodeIndex = 0; hydroNodeIndex < winningMapNodes.size(); ++hydroNodeIndex) {
+        if (!winningMapNodes[hydroNodeIndex]) {
             continue;
         }
 
-        MapNode *primaryMapNode = map[*winningMapNodeIndices[hydroNodeIndex]];
+        MapNode *primaryMapNode = winningMapNodes[hydroNodeIndex]->mapNode;
         primaryMapNode->nearestHydroNode = &hydroNodes[hydroNodeIndex];
         primaryMapNode->hydroNodeDistance = 0.0f;
         primaryNodes.push_back(primaryMapNode);
@@ -402,11 +408,10 @@ void assignRemainingMapNodesToHydroNodes(
     }
 }
 
-void assignNearestHydroNodesByEdgeDistance(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
-    const std::vector<MapNode *> initialNodes = makePrimaryHydroMatchAssignments(map, hydroNodes);
-    if (!map.empty() && initialNodes.empty()) {
-        throw std::runtime_error("No map node has a primary hydro match within 100 m.");
-    }
+void assignNearestHydroNodesByEdgeDistance(
+    std::vector<MapNode *> &map,
+    const std::vector<MapNode *> &initialNodes
+) {
 
     std::unordered_map<MapNode *, size_t> mapOrder;
     std::unordered_map<MapNode *, double> bestDistances;
@@ -432,8 +437,14 @@ void assignNearestHydroNodesByEdgeDistance(std::vector<MapNode *> &map, std::vec
     }
 }
 
-void assignNearestHydroNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
-    assignNearestHydroNodesByEdgeDistance(map, hydroNodes);
+void assignHydroNodesToMapNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
+    const std::vector<MapNode *> primaryNodes = makePrimaryHydroMatchAssignments(map, hydroNodes);
+    if (!map.empty() && primaryNodes.empty()) {
+        std::ostringstream errorMessage;
+        errorMessage << "No map node has a primary hydro match within " << nearbyHydroMatchRadiusMeters << " m.";
+        throw std::runtime_error(errorMessage.str());
+    }
+    assignNearestHydroNodesByEdgeDistance(map, primaryNodes);
 }
 
 // Adjust the map's elevation values to make the minimum depth in distributary channels
@@ -1475,7 +1486,7 @@ void initializeAllRecruitPoints(std::vector<InitialPopulation> &initialPopulatio
 
     //assignCrossChannelEdges(dest); // OBSOLETE
     checkDisjointDistributariesAndOtherMapErrors(dest, recruitPoints, protectedNodes);
-    assignNearestHydroNodes(dest, hydroNodes);
+    assignHydroNodesToMapNodes(dest, hydroNodes);
     // fixElevations(dest, hydroNodes);
 
     validateAllEdgeConsistency(dest);
@@ -1724,7 +1735,7 @@ void loadMap(
     checkDisjointDistributariesAndOtherMapErrors(zeroBasedDest, recruitPoints, protectedNodes);
 
     try {
-        assignNearestHydroNodes(zeroBasedDest, hydroNodes);
+        assignHydroNodesToMapNodes(zeroBasedDest, hydroNodes);
     } catch (const std::exception &error) {
         std::cerr << "Error: Hydro node assignment failed: " << error.what() << std::endl;
         exit(1);

@@ -37,7 +37,7 @@
 #include "catch2/catch_approx.hpp"
 
 void removeSkippedHydroNodes(std::vector<DistribHydroNode> &nodes, const std::vector<bool> &skipNode);
-void assignNearestHydroNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes);
+void assignHydroNodesToMapNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes);
 
 extern char **environ;
 
@@ -1327,7 +1327,7 @@ TEST_CASE("exact hydro matches may be shared and choose the nearest vector entry
     addHydroNode(hydroNodes, 900, 0.5f);
     addHydroNode(hydroNodes, 2, -0.5f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(firstMapNode->nearestHydroNode == &hydroNodes[0]);
     REQUIRE(secondMapNode->nearestHydroNode == &hydroNodes[0]);
@@ -1342,7 +1342,7 @@ TEST_CASE("exact hydro matches may be shared and choose the nearest vector entry
     addHydroNode(utmHydroNodes, 1000,
                  std::nextafter(5000000.0f, std::numeric_limits<float>::infinity()), 5000000.0f);
 
-    assignNearestHydroNodes(utmMap.nodes, utmHydroNodes);
+    assignHydroNodesToMapNodes(utmMap.nodes, utmHydroNodes);
 
     REQUIRE(utmMapNode->nearestHydroNode == &utmHydroNodes[0]);
     REQUIRE(utmMapNode->hydroNodeDistance == 0.0f);
@@ -1357,7 +1357,7 @@ TEST_CASE("exact hydro matches cannot be displaced by nearby matches", "[load][h
     addHydroNode(hydroNodes, 900, 1.0f);
     addHydroNode(hydroNodes, 2, 80.0f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(exactMapNode->nearestHydroNode == &hydroNodes[0]);
     REQUIRE(nearbyMapNode->nearestHydroNode == &hydroNodes[1]);
@@ -1371,7 +1371,7 @@ TEST_CASE("near hydro matching includes its 100 meter radius", "[load][hydro-map
     std::vector<DistribHydroNode> boundaryHydroNodes;
     addHydroNode(boundaryHydroNodes, 42, 100.0f);
 
-    assignNearestHydroNodes(boundaryMap.nodes, boundaryHydroNodes);
+    assignHydroNodesToMapNodes(boundaryMap.nodes, boundaryHydroNodes);
 
     REQUIRE(boundaryNode->nearestHydroNode == &boundaryHydroNodes[0]);
 
@@ -1381,7 +1381,7 @@ TEST_CASE("near hydro matching includes its 100 meter radius", "[load][hydro-map
     addHydroNode(outsideHydroNodes, 42,
                  std::nextafter(100.0f, std::numeric_limits<float>::infinity()));
 
-    REQUIRE_THROWS_AS(assignNearestHydroNodes(outsideMap.nodes, outsideHydroNodes), std::runtime_error);
+    REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(outsideMap.nodes, outsideHydroNodes), std::runtime_error);
     REQUIRE(outsideNode->nearestHydroNode == nullptr);
 }
 
@@ -1392,7 +1392,7 @@ TEST_CASE("near hydro ties choose the earliest hydro vector entry", "[load][hydr
     addHydroNode(hydroNodes, 900, 2.0f);
     addHydroNode(hydroNodes, 2, -2.0f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(mapNode->nearestHydroNode == &hydroNodes[0]);
 }
@@ -1405,7 +1405,7 @@ TEST_CASE("near hydro competition chooses the closest map node even when visited
     std::vector<DistribHydroNode> hydroNodes;
     addHydroNode(hydroNodes, 100, 0.0f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(closerMapNode->nearestHydroNode == &hydroNodes[0]);
     REQUIRE(closerMapNode->mapNodeSourceForSharedHydro == nullptr);
@@ -1423,7 +1423,7 @@ TEST_CASE("near hydro ties preserve map order and losing nodes do not retry", "[
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 100, 5.0f);
 
-        assignNearestHydroNodes(map.nodes, hydroNodes);
+        assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
         REQUIRE(firstMapNode->mapNodeSourceForSharedHydro == nullptr);
         REQUIRE(secondMapNode->mapNodeSourceForSharedHydro == firstMapNode);
@@ -1439,7 +1439,7 @@ TEST_CASE("near hydro ties preserve map order and losing nodes do not retry", "[
         addHydroNode(hydroNodes, 200, 20.0f);
         addHydroNode(hydroNodes, 100, 4.0f);
 
-        assignNearestHydroNodes(map.nodes, hydroNodes);
+        assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
         REQUIRE(winner->nearestHydroNode == &hydroNodes[1]);
         REQUIRE(winner->mapNodeSourceForSharedHydro == nullptr);
@@ -1465,7 +1465,7 @@ TEST_CASE("secondary hydro matches follow the shortest graph distance", "[load][
     addHydroNode(hydroNodes, 900, 100.0f);
     addHydroNode(hydroNodes, 1, 0.0f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(firstPrimary->mapNodeSourceForSharedHydro == nullptr);
     REQUIRE(secondPrimary->mapNodeSourceForSharedHydro == nullptr);
@@ -1494,7 +1494,7 @@ TEST_CASE("equal graph paths favor map order and zero-length edges preserve prim
     addHydroNode(hydroNodes, 900, 100.0f);
     addHydroNode(hydroNodes, 1, 0.0f);
 
-    assignNearestHydroNodes(map.nodes, hydroNodes);
+    assignHydroNodesToMapNodes(map.nodes, hydroNodes);
 
     REQUIRE(firstPrimary->nearestHydroNode == &hydroNodes[1]);
     REQUIRE(secondPrimary->nearestHydroNode == &hydroNodes[0]);
@@ -1513,7 +1513,7 @@ TEST_CASE("hydro assignment rejects missing and unreachable primary matches", "[
         std::vector<MapNode *> map;
         std::vector<DistribHydroNode> hydroNodes;
 
-        REQUIRE_NOTHROW(assignNearestHydroNodes(map, hydroNodes));
+        REQUIRE_NOTHROW(assignHydroNodesToMapNodes(map, hydroNodes));
         REQUIRE(map.empty());
     }
 
@@ -1523,13 +1523,13 @@ TEST_CASE("hydro assignment rejects missing and unreachable primary matches", "[
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 1, 0.0f);
 
-        assignNearestHydroNodes(map.nodes, hydroNodes);
+        assignHydroNodesToMapNodes(map.nodes, hydroNodes);
         REQUIRE(node->nearestHydroNode == &hydroNodes[0]);
         REQUIRE(node->hydroNodeDistance == 0.0f);
 
         hydroNodes[0].x = 1000.0f;
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::runtime_error);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::runtime_error);
         REQUIRE(node->nearestHydroNode == nullptr);
         REQUIRE(node->mapNodeSourceForSharedHydro == nullptr);
         REQUIRE(node->hydroNodeDistance == std::numeric_limits<float>::max());
@@ -1542,7 +1542,7 @@ TEST_CASE("hydro assignment rejects missing and unreachable primary matches", "[
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 10, 0.0f);
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::runtime_error);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::runtime_error);
         REQUIRE(primary->nearestHydroNode == &hydroNodes[0]);
         REQUIRE(unreachable->nearestHydroNode == nullptr);
     }
@@ -1554,7 +1554,7 @@ TEST_CASE("hydro assignment rejects invalid coordinates and edge lengths", "[loa
         addOwnedMapNode(map, 1, std::numeric_limits<float>::quiet_NaN(), 0.0f);
         std::vector<DistribHydroNode> hydroNodes;
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::invalid_argument);
     }
 
     SECTION("hydro coordinates must be finite") {
@@ -1563,7 +1563,7 @@ TEST_CASE("hydro assignment rejects invalid coordinates and edge lengths", "[loa
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 1, std::numeric_limits<float>::infinity());
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::invalid_argument);
     }
 
     SECTION("edge lengths must be nonnegative") {
@@ -1574,7 +1574,7 @@ TEST_CASE("hydro assignment rejects invalid coordinates and edge lengths", "[loa
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 1, 0.0f);
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::invalid_argument);
     }
 
     SECTION("edge lengths must be finite") {
@@ -1585,7 +1585,7 @@ TEST_CASE("hydro assignment rejects invalid coordinates and edge lengths", "[loa
         std::vector<DistribHydroNode> hydroNodes;
         addHydroNode(hydroNodes, 1, 0.0f);
 
-        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+        REQUIRE_THROWS_AS(assignHydroNodesToMapNodes(map.nodes, hydroNodes), std::invalid_argument);
     }
 }
 
@@ -1594,6 +1594,7 @@ TEST_CASE("loadMap reports hydro assignment failures before completing", "[load]
 
     REQUIRE_FALSE(result.timedOut);
     REQUIRE(result.exitCode != 0);
-    REQUIRE(result.output.find("Hydro node assignment failed: No map node has a primary hydro match") != std::string::npos);
+    REQUIRE(result.output.find("Hydro node assignment failed: No map node has a primary hydro match within 100 m.") !=
+            std::string::npos);
     REQUIRE(result.output.find("Finished loading map") == std::string::npos);
 }
