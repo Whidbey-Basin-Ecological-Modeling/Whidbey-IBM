@@ -13,6 +13,7 @@ set(MODEL_SOURCES
         ../src/fish_post_movement.cpp
         ../src/habitat.cpp
         ../src/hydro.cpp
+        ../src/hydro_node_assigner.cpp
         ../src/initial_population.cpp
         ../src/load.cpp
         ../src/load_utils.cpp
@@ -34,6 +35,7 @@ set(TEST_SOURCES
         util_test.cpp
         is_missing_indicator_test.cpp
         load_test.cpp
+        hydro_node_assigner_test.cpp
         fish_movement_pathfinding_test.cpp
         fish_movement_factory_test.cpp
         fish_move_test.cpp

@@ -106,6 +106,7 @@ set(COMMON_SOURCES
   src/fish_post_movement.cpp
   src/habitat.cpp
   src/hydro.cpp
+  src/hydro_node_assigner.cpp
   src/load.cpp
   src/load_utils.cpp
   src/map.cpp
