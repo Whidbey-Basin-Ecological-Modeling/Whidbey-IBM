@@ -8,6 +8,7 @@
 #include "util.h"
 
 #include <iostream>
+#include <unordered_map>
 
 #include "load.h"
 
