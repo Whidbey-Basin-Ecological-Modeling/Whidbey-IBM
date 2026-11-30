@@ -6,6 +6,7 @@
 #define RECRUIT_POPULATION_H
 
 #include <vector>
+#include <unordered_map>
 #include <rapidjson/document.h>
 
 class MapNode;
