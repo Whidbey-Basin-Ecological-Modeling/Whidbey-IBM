@@ -4,19 +4,29 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <signal.h>
+#include <spawn.h>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <netcdf>
 #include "load.h"
 #include "map.h"
@@ -27,6 +37,9 @@
 #include "catch2/catch_approx.hpp"
 
 void removeSkippedHydroNodes(std::vector<DistribHydroNode> &nodes, const std::vector<bool> &skipNode);
+void assignNearestHydroNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes);
+
+extern char **environ;
 
 class TemporaryHydroFile {
 public:
@@ -97,9 +110,9 @@ private:
 };
 
 void loadMapFromTestFiles(const TemporaryMapFiles &files, std::vector<MapNode *> &nodes,
-                          std::vector<DistribHydroNode> &hydroNodes) {
+                          std::vector<DistribHydroNode> &hydroNodes, float hydroX = 1.0f) {
     hydroNodes.emplace_back(101);
-    hydroNodes.back().x = 1.0f;
+    hydroNodes.back().x = hydroX;
     hydroNodes.back().y = 0.0f;
     std::vector<InitialPopulation> initialPopulations(1);
     initialPopulations[0].entryNodeIds = {1};
@@ -130,40 +143,76 @@ struct MapNodesOwner {
 struct ChildProcessResult {
     int exitCode;
     std::string output;
+    bool timedOut;
 };
 
-ChildProcessResult loadMapInChildProcess(const TemporaryMapFiles &files) {
-    int outputPipe[2];
-    REQUIRE(pipe(outputPipe) == 0);
-    std::cout.flush();
-    std::cerr.flush();
-    const pid_t child = fork();
-    REQUIRE(child >= 0);
-    if (child == 0) {
-        close(outputPipe[0]);
-        if (dup2(outputPipe[1], STDOUT_FILENO) == -1 || dup2(outputPipe[1], STDERR_FILENO) == -1) {
-            std::_Exit(125);
-        }
-        close(outputPipe[1]);
-        std::vector<MapNode *> nodes;
-        std::vector<DistribHydroNode> hydroNodes;
-        loadMapFromTestFiles(files, nodes, hydroNodes);
-        std::_Exit(0);
+std::string testExecutablePath() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> path(size);
+    REQUIRE(_NSGetExecutablePath(path.data(), &size) == 0);
+    return path.data();
+#else
+    return std::filesystem::read_symlink("/proc/self/exe").string();
+#endif
+}
+
+ChildProcessResult loadMapInChildProcess(const std::string &testName,
+                                        std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> outputFile(std::tmpfile(), &std::fclose);
+    REQUIRE(outputFile != nullptr);
+    const int outputDescriptor = fileno(outputFile.get());
+
+    posix_spawn_file_actions_t actions;
+    REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
+    const int stdoutResult = posix_spawn_file_actions_adddup2(&actions, outputDescriptor, STDOUT_FILENO);
+    const int stderrResult = posix_spawn_file_actions_adddup2(&actions, outputDescriptor, STDERR_FILENO);
+    if (stdoutResult != 0 || stderrResult != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        FAIL("Could not redirect child process output");
     }
 
-    close(outputPipe[1]);
-    std::string output;
-    char buffer[256];
-    ssize_t bytesRead;
-    while ((bytesRead = read(outputPipe[0], buffer, sizeof(buffer))) > 0) {
-        output.append(buffer, static_cast<size_t>(bytesRead));
-    }
-    close(outputPipe[0]);
+    std::string executable = testExecutablePath();
+    std::string testFilter = testName;
+    char reporterFlag[] = "--reporter";
+    char reporter[] = "console";
+    char *arguments[] = {executable.data(), testFilter.data(), reporterFlag, reporter, nullptr};
+    pid_t child = 0;
+    const int spawnResult = posix_spawn(&child, executable.c_str(), &actions, nullptr, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    REQUIRE(spawnResult == 0);
 
     int status = 0;
-    REQUIRE(waitpid(child, &status, 0) == child);
-    REQUIRE(WIFEXITED(status));
-    return {WEXITSTATUS(status), output};
+    pid_t waitResult = 0;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+        waitResult = waitpid(child, &status, WNOHANG);
+        if (waitResult == child || (waitResult == -1 && errno != EINTR)) {
+            break;
+        }
+        waitResult = 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    const bool timedOut = waitResult == 0;
+    if (timedOut) {
+        kill(child, SIGKILL);
+        do {
+            waitResult = waitpid(child, &status, 0);
+        } while (waitResult == -1 && errno == EINTR);
+    }
+    REQUIRE(waitResult == child);
+    REQUIRE((timedOut || WIFEXITED(status)));
+
+    REQUIRE(std::fseek(outputFile.get(), 0, SEEK_SET) == 0);
+    std::string output;
+    char buffer[256];
+    size_t bytesRead;
+    while ((bytesRead = std::fread(buffer, 1, sizeof(buffer), outputFile.get())) > 0) {
+        output.append(buffer, bytesRead);
+    }
+    REQUIRE(std::ferror(outputFile.get()) == 0);
+    return {timedOut ? -1 : WEXITSTATUS(status), output, timedOut};
 }
 
 void writeHydroFixture(const std::filesystem::path &path, const std::vector<int> &ids,
@@ -209,6 +258,27 @@ auto createTestNode(int id = 0, HabitatType type = HabitatType::Distributary) {
     auto node = std::make_unique<MapNode>(type, 0.0f, 0.0f, 0.0f);
     node->id = id;
     return node;
+}
+
+MapNode *addOwnedMapNode(MapNodesOwner &map, int id, float x, float y) {
+    auto node = createTestNode(id);
+    node->x = x;
+    node->y = y;
+    MapNode *mapNode = node.release();
+    map.nodes.push_back(mapNode);
+    return mapNode;
+}
+
+void connectMapNodes(MapNode *source, MapNode *target, float length) {
+    const Edge edge(source, target, length);
+    source->edges.push_back(edge);
+    target->edges.push_back(edge);
+}
+
+void addHydroNode(std::vector<DistribHydroNode> &hydroNodes, unsigned id, float x, float y = 0.0f) {
+    hydroNodes.emplace_back(id);
+    hydroNodes.back().x = x;
+    hydroNodes.back().y = y;
 }
 
 TEST_CASE("checkAndAddEdge functionality (unified edges)", "[edges]") {
@@ -1181,10 +1251,47 @@ TEST_CASE("HydroModel validates initial offset and available records", "[load][h
     REQUIRE_THROWS_AS(([&] { HydroModel invalidModel(flowPath, 2); }()), std::runtime_error);
 }
 
-TEST_CASE("loadMap rejects disconnected nodes before hydro assignment", "[load]") {
-    TemporaryMapFiles files(true);
-    const ChildProcessResult result = loadMapInChildProcess(files);
+TEST_CASE("loadMap child disconnected fixture", "[.load-map-child]") {
+    static TemporaryMapFiles files(true);
+    MapNodesOwner map;
+    std::vector<DistribHydroNode> hydroNodes;
+    loadMapFromTestFiles(files, map.nodes, hydroNodes);
+}
 
+TEST_CASE("loadMap child hydro failure fixture", "[.load-map-child]") {
+    static TemporaryMapFiles files(false);
+    MapNodesOwner map;
+    std::vector<DistribHydroNode> hydroNodes;
+    loadMapFromTestFiles(files, map.nodes, hydroNodes, 1000.0f);
+}
+
+TEST_CASE("loadMap child connected fixture", "[.load-map-child]") {
+    static TemporaryMapFiles files(false);
+    MapNodesOwner map;
+    std::vector<DistribHydroNode> hydroNodes;
+    loadMapFromTestFiles(files, map.nodes, hydroNodes);
+}
+
+TEST_CASE("loadMap child stalled fixture", "[.load-map-child]") {
+    std::cout << "Stalled child fixture started" << std::endl;
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+}
+
+TEST_CASE("loadMap child process captures output and times out", "[load]") {
+    const ChildProcessResult completed = loadMapInChildProcess("loadMap child connected fixture");
+    REQUIRE_FALSE(completed.timedOut);
+    REQUIRE(completed.exitCode == 0);
+    REQUIRE(completed.output.find("Finished loading map") != std::string::npos);
+
+    const ChildProcessResult stalled = loadMapInChildProcess("loadMap child stalled fixture", std::chrono::seconds(1));
+    REQUIRE(stalled.timedOut);
+    REQUIRE(stalled.output.find("Stalled child fixture started") != std::string::npos);
+}
+
+TEST_CASE("loadMap rejects disconnected nodes before hydro assignment", "[load]") {
+    const ChildProcessResult result = loadMapInChildProcess("loadMap child disconnected fixture");
+
+    REQUIRE_FALSE(result.timedOut);
     REQUIRE(result.exitCode != 0);
     REQUIRE(result.output.find("Found 2 map nodes disconnected from all recruit points") != std::string::npos);
     REQUIRE(result.output.find("Finished loading map") == std::string::npos);
@@ -1202,4 +1309,235 @@ TEST_CASE("loadMap continues hydro assignment for connected nodes", "[load]") {
     REQUIRE(map.nodes[1]->nearestHydroNode == &hydroNodes[0]);
     REQUIRE(map.nodes[1]->hydroNodeDistance == 0.0f);
     REQUIRE(map.nodes[2]->nearestHydroNode == &hydroNodes[0]);
+}
+
+TEST_CASE("MapNode initializes primary hydro mapping metadata", "[load][hydro-mapping]") {
+    MapNode locationNode(1, 0.0f, 0.0f);
+    auto habitatNode = createTestNode();
+
+    REQUIRE(locationNode.mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(habitatNode->mapNodeSourceForSharedHydro == nullptr);
+}
+
+TEST_CASE("hydro primary matching prioritizes exact pairs and uses map order for ties", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *nearMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *exactMapNode = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 900, 110.0f);
+    addHydroNode(hydroNodes, 2, 100.5f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(nearMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(exactMapNode->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(nearMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(exactMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(nearMapNode->hydroNodeDistance == 0.0f);
+    REQUIRE(exactMapNode->hydroNodeDistance == 0.0f);
+
+    MapNodesOwner tiedMap;
+    MapNode *firstMapNode = addOwnedMapNode(tiedMap, 1, 0.0f, 0.0f);
+    MapNode *secondMapNode = addOwnedMapNode(tiedMap, 2, 0.5f, 0.0f);
+    std::vector<DistribHydroNode> tiedHydroNodes;
+    addHydroNode(tiedHydroNodes, 700, 0.25f);
+    addHydroNode(tiedHydroNodes, 100, 0.5f);
+
+    assignNearestHydroNodes(tiedMap.nodes, tiedHydroNodes);
+
+    REQUIRE(firstMapNode->nearestHydroNode == &tiedHydroNodes[0]);
+    REQUIRE(secondMapNode->nearestHydroNode == &tiedHydroNodes[1]);
+
+    MapNodesOwner utmMap;
+    MapNode *utmMapNode = addOwnedMapNode(utmMap, 1, 5000000.0f, 5000000.0f);
+    std::vector<DistribHydroNode> utmHydroNodes;
+    addHydroNode(utmHydroNodes, 1000,
+                 std::nextafter(5000000.0f, std::numeric_limits<float>::infinity()), 5000000.0f);
+
+    assignNearestHydroNodes(utmMap.nodes, utmHydroNodes);
+
+    REQUIRE(utmMapNode->nearestHydroNode == &utmHydroNodes[0]);
+    REQUIRE(utmMapNode->hydroNodeDistance == 0.0f);
+}
+
+TEST_CASE("near hydro matching uses nearest unused vector entry and includes its radius", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *firstMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *secondMapNode = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 900, 1.0f);
+    addHydroNode(hydroNodes, 1, 105.0f);
+    addHydroNode(hydroNodes, 700, -1.0f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(firstMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(secondMapNode->nearestHydroNode == &hydroNodes[1]);
+
+    MapNodesOwner boundaryMap;
+    MapNode *boundaryNode = addOwnedMapNode(boundaryMap, 1, 0.0f, 0.0f);
+    std::vector<DistribHydroNode> boundaryHydroNodes;
+    addHydroNode(boundaryHydroNodes, 42, 152.4f);
+
+    assignNearestHydroNodes(boundaryMap.nodes, boundaryHydroNodes);
+
+    REQUIRE(boundaryNode->nearestHydroNode == &boundaryHydroNodes[0]);
+
+    MapNodesOwner outsideMap;
+    MapNode *outsideNode = addOwnedMapNode(outsideMap, 1, 0.0f, 0.0f);
+    std::vector<DistribHydroNode> outsideHydroNodes;
+    addHydroNode(outsideHydroNodes, 42,
+                 std::nextafter(152.4f, std::numeric_limits<float>::infinity()));
+
+    REQUIRE_THROWS_AS(assignNearestHydroNodes(outsideMap.nodes, outsideHydroNodes), std::runtime_error);
+    REQUIRE(outsideNode->nearestHydroNode == nullptr);
+}
+
+TEST_CASE("secondary hydro matches follow the shortest graph distance", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *firstPrimary = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *secondPrimary = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    MapNode *intermediate = addOwnedMapNode(map, 3, 20.0f, 0.0f);
+    MapNode *secondary = addOwnedMapNode(map, 4, 30.0f, 0.0f);
+    MapNode *nextSecondary = addOwnedMapNode(map, 5, 40.0f, 0.0f);
+    connectMapNodes(firstPrimary, intermediate, 1.0f);
+    connectMapNodes(intermediate, secondary, 1.0f);
+    connectMapNodes(secondPrimary, secondary, 0.75f);
+    connectMapNodes(secondary, nextSecondary, 0.25f);
+
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 900, 100.0f);
+    addHydroNode(hydroNodes, 1, 0.0f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(firstPrimary->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(secondPrimary->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(firstPrimary->hydroNodeDistance == 0.0f);
+    REQUIRE(secondPrimary->hydroNodeDistance == 0.0f);
+    REQUIRE(secondary->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(secondary->mapNodeSourceForSharedHydro == secondPrimary);
+    REQUIRE(secondary->hydroNodeDistance == 0.75f);
+    REQUIRE(nextSecondary->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(nextSecondary->mapNodeSourceForSharedHydro == secondPrimary);
+    REQUIRE(nextSecondary->hydroNodeDistance == 1.0f);
+}
+
+TEST_CASE("equal graph paths favor map order and zero-length edges preserve primaries", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *firstPrimary = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *secondPrimary = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    MapNode *tiedSecondary = addOwnedMapNode(map, 3, 50.0f, 0.0f);
+    MapNode *zeroDistanceSecondary = addOwnedMapNode(map, 4, 200.0f, 0.0f);
+    connectMapNodes(firstPrimary, secondPrimary, 0.0f);
+    connectMapNodes(firstPrimary, tiedSecondary, 1.0f);
+    connectMapNodes(secondPrimary, tiedSecondary, 1.0f);
+    connectMapNodes(firstPrimary, zeroDistanceSecondary, 0.0f);
+
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 900, 100.0f);
+    addHydroNode(hydroNodes, 1, 0.0f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(firstPrimary->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(secondPrimary->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(firstPrimary->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(secondPrimary->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(tiedSecondary->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(tiedSecondary->mapNodeSourceForSharedHydro == firstPrimary);
+    REQUIRE(tiedSecondary->hydroNodeDistance == 1.0f);
+    REQUIRE(zeroDistanceSecondary->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(zeroDistanceSecondary->mapNodeSourceForSharedHydro == firstPrimary);
+    REQUIRE(zeroDistanceSecondary->hydroNodeDistance == 0.0f);
+}
+
+TEST_CASE("hydro assignment rejects missing and unreachable primary matches", "[load][hydro-mapping]") {
+    SECTION("empty map needs no assignment") {
+        std::vector<MapNode *> map;
+        std::vector<DistribHydroNode> hydroNodes;
+
+        REQUIRE_NOTHROW(assignNearestHydroNodes(map, hydroNodes));
+        REQUIRE(map.empty());
+    }
+
+    SECTION("no viable primary clears previous mapping state") {
+        MapNodesOwner map;
+        MapNode *node = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 1, 0.0f);
+
+        assignNearestHydroNodes(map.nodes, hydroNodes);
+        REQUIRE(node->nearestHydroNode == &hydroNodes[0]);
+        REQUIRE(node->hydroNodeDistance == 0.0f);
+
+        hydroNodes[0].x = 1000.0f;
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::runtime_error);
+        REQUIRE(node->nearestHydroNode == nullptr);
+        REQUIRE(node->mapNodeSourceForSharedHydro == nullptr);
+        REQUIRE(node->hydroNodeDistance == std::numeric_limits<float>::max());
+    }
+
+    SECTION("component without a primary is unreachable") {
+        MapNodesOwner map;
+        MapNode *primary = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        MapNode *unreachable = addOwnedMapNode(map, 2, 1000.0f, 0.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 10, 0.0f);
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::runtime_error);
+        REQUIRE(primary->nearestHydroNode == &hydroNodes[0]);
+        REQUIRE(unreachable->nearestHydroNode == nullptr);
+    }
+}
+
+TEST_CASE("hydro assignment rejects invalid coordinates and edge lengths", "[load][hydro-mapping]") {
+    SECTION("map coordinates must be finite") {
+        MapNodesOwner map;
+        addOwnedMapNode(map, 1, std::numeric_limits<float>::quiet_NaN(), 0.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+    }
+
+    SECTION("hydro coordinates must be finite") {
+        MapNodesOwner map;
+        addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 1, std::numeric_limits<float>::infinity());
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+    }
+
+    SECTION("edge lengths must be nonnegative") {
+        MapNodesOwner map;
+        MapNode *first = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        MapNode *second = addOwnedMapNode(map, 2, 1.0f, 0.0f);
+        connectMapNodes(first, second, -1.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 1, 0.0f);
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+    }
+
+    SECTION("edge lengths must be finite") {
+        MapNodesOwner map;
+        MapNode *first = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        MapNode *second = addOwnedMapNode(map, 2, 1.0f, 0.0f);
+        connectMapNodes(first, second, std::numeric_limits<float>::infinity());
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 1, 0.0f);
+
+        REQUIRE_THROWS_AS(assignNearestHydroNodes(map.nodes, hydroNodes), std::invalid_argument);
+    }
+}
+
+TEST_CASE("loadMap reports hydro assignment failures before completing", "[load][hydro-mapping]") {
+    const ChildProcessResult result = loadMapInChildProcess("loadMap child hydro failure fixture");
+
+    REQUIRE_FALSE(result.timedOut);
+    REQUIRE(result.exitCode != 0);
+    REQUIRE(result.output.find("Hydro node assignment failed: No map node has a primary hydro match") != std::string::npos);
+    REQUIRE(result.output.find("Finished loading map") == std::string::npos);
 }

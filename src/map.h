@@ -66,6 +66,7 @@ public:
     Edge *crossChannelB;
 
     DistribHydroNode *nearestHydroNode;
+    MapNode *mapNodeSourceForSharedHydro;
     float hydroNodeDistance;
     // List of Fish::id of living fish such that Fish::location == this -- updated in Model::countAll
     std::vector<long> residentIds;

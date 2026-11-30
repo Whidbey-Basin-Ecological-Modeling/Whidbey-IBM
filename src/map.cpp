@@ -11,7 +11,8 @@ Edge::Edge(MapNode *source, MapNode *target, float length)
 MapNode::MapNode(Habitat habitat, float area, float elev, float pathDist)
         : id(-1), habitat(habitat), area(area), elev(elev), pathDist(pathDist),
         crossChannelA(nullptr), crossChannelB(nullptr),
-        nearestHydroNode(nullptr), hydroNodeDistance(std::numeric_limits<float>::max()),
+        nearestHydroNode(nullptr), mapNodeSourceForSharedHydro(nullptr),
+        hydroNodeDistance(std::numeric_limits<float>::max()),
         popDensity(0.0f)
 {}
 
@@ -22,7 +23,8 @@ MapNode::MapNode(HabitatType fineHabitat, float area, float elev, float pathDist
 MapNode::MapNode(int id, float x, float y)
         : id(id), x(x), y(y), habitat(HabitatType::Distributary), area(0.0f), elev(0.0f), pathDist(0.0f),
         crossChannelA(nullptr), crossChannelB(nullptr),
-        nearestHydroNode(nullptr), hydroNodeDistance(std::numeric_limits<float>::max()),
+        nearestHydroNode(nullptr), mapNodeSourceForSharedHydro(nullptr),
+        hydroNodeDistance(std::numeric_limits<float>::max()),
         popDensity(0.0f)
 {}
 

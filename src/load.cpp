@@ -29,6 +29,9 @@ inline float distance(float x1, float y1, float x2, float y2) {
     return sqrt(dx*dx + dy*dy);
 }
 
+constexpr double exactHydroMatchRadiusMeters = 0.5;
+constexpr double nearbyHydroMatchRadiusMeters = 152.4;
+
 void removeSkippedHydroNodes(std::vector<DistribHydroNode> &nodes, const std::vector<bool> &skipNode) {
     size_t retainedNodeCount = 0;
     for (size_t sourcePosition = 0; sourcePosition < nodes.size(); ++sourcePosition) {
@@ -166,85 +169,209 @@ void loadDistribHydro(std::string &flowPath, std::vector<DistribHydroNode> &node
     }
 }
 
-void assignHydroNodeToMapNodeWithDistance(const unsigned hydroNodeIndex, MapNode *mapNode, const float distance, std::vector<DistribHydroNode> &hydroNodes) {
-    mapNode->nearestHydroNode = &hydroNodes[hydroNodeIndex];
-    mapNode->hydroNodeDistance = distance;
+void resetHydroAssignmentState(const std::vector<MapNode *> &map) {
+    for (MapNode *node : map) {
+        if (node == nullptr) {
+            throw std::invalid_argument("Map contains a null node.");
+        }
+        node->nearestHydroNode = nullptr;
+        node->mapNodeSourceForSharedHydro = nullptr;
+        node->hydroNodeDistance = std::numeric_limits<float>::max();
+    }
 }
 
-void initializeEachHydroNodeToNearestMapNode(const std::vector<MapNode *> & map, const std::vector<DistribHydroNode> & hydroNodes, std::unordered_set<MapNode*>& assignedNodes) {
-    for (unsigned hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
-        MapNode* closestNode = nullptr;
-        float closestDistance = std::numeric_limits<float>::max();
-        for (MapNode *node : map) {
-            // if (!isDistributaryOrNearshore(node->type)) {
-            //     continue;;
-            // }
-            const float nodeDistance = distance(hydroNodes[hydroNodeIndex].x, hydroNodes[hydroNodeIndex].y, node->x, node->y);
-            if (nodeDistance < closestDistance) {
-                closestDistance = nodeDistance;
-                closestNode = node;
-                if (closestDistance == 0.0f) {
-                    break;
-                }
+void validateHydroAssignmentInput(
+    const std::vector<MapNode *> &map,
+    const std::vector<DistribHydroNode> &hydroNodes
+) {
+    std::unordered_map<MapNode *, size_t> mapOrder;
+    mapOrder.reserve(map.size());
+    for (size_t mapNodeIndex = 0; mapNodeIndex < map.size(); ++mapNodeIndex) {
+        mapOrder.emplace(map[mapNodeIndex], mapNodeIndex);
+    }
+    for (size_t mapNodeIndex = 0; mapNodeIndex < map.size(); ++mapNodeIndex) {
+        if (!std::isfinite(map[mapNodeIndex]->x) || !std::isfinite(map[mapNodeIndex]->y)) {
+            throw std::invalid_argument("Map node coordinates must be finite.");
+        }
+        for (const Edge &edge : map[mapNodeIndex]->edges) {
+            if (!std::isfinite(edge.length) || edge.length < 0.0f) {
+                throw std::invalid_argument("Map edge lengths must be finite and nonnegative.");
+            }
+            if (edge.source != map[mapNodeIndex] && edge.target != map[mapNodeIndex]) {
+                throw std::invalid_argument("Map node contains an edge that does not reference it.");
+            }
+            if (mapOrder.find(edge.otherEnd(map[mapNodeIndex])) == mapOrder.end()) {
+                throw std::invalid_argument("Map edge references a node outside the assignment map.");
             }
         }
-        if (closestDistance < closestNode->hydroNodeDistance) {
-            assignHydroNodeToMapNodeWithDistance(hydroNodeIndex, closestNode, closestNode->hydroNodeDistance, const_cast<std::vector<DistribHydroNode> &>(hydroNodes)); // TODO: possible bug using wrong distance?
-            assignedNodes.emplace(closestNode);
+    }
+    for (const DistribHydroNode &hydroNode : hydroNodes) {
+        if (!std::isfinite(hydroNode.x) || !std::isfinite(hydroNode.y)) {
+            throw std::invalid_argument("Hydro node coordinates must be finite.");
         }
     }
-    for (auto assignedNode : assignedNodes) {
-        assignedNode->hydroNodeDistance = 0;
+}
+
+void assignExactPrimaryHydroMatches(
+    const std::vector<MapNode *> &map,
+    std::vector<DistribHydroNode> &hydroNodes,
+    std::vector<bool> &usedHydroNodes,
+    std::vector<MapNode *> &primaryNodes
+) {
+    for (size_t hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
+        MapNode *closestNode = nullptr;
+        double closestDistance = exactHydroMatchRadiusMeters;
+        for (MapNode *node : map) {
+            if (node->nearestHydroNode != nullptr) {
+                continue;
+            }
+            const double xDistance = static_cast<double>(hydroNodes[hydroNodeIndex].x) - node->x;
+            const double yDistance = static_cast<double>(hydroNodes[hydroNodeIndex].y) - node->y;
+            const double nodeDistance = std::hypot(xDistance, yDistance);
+            if (nodeDistance <= exactHydroMatchRadiusMeters &&
+                (closestNode == nullptr || nodeDistance < closestDistance)) {
+                closestDistance = nodeDistance;
+                closestNode = node;
+            }
+        }
+        if (closestNode != nullptr) {
+            closestNode->nearestHydroNode = &hydroNodes[hydroNodeIndex];
+            closestNode->hydroNodeDistance = 0.0f;
+            usedHydroNodes[hydroNodeIndex] = true;
+            primaryNodes.push_back(closestNode);
+        }
     }
 }
 
-class MinPriorityTupleComparator {
-public:
-    bool operator()(const std::tuple<float, MapNode*>& lhs,
-                const std::tuple<float, MapNode*>& rhs) const {
-        return std::get<0>(lhs) > std::get<0>(rhs);
-    }
-};
-
-
-using DijkstraMinQueue = std::priority_queue<
-    std::tuple<float, MapNode*>,
-    std::vector<std::tuple<float, MapNode*>>,
-    MinPriorityTupleComparator
->;
-
-void initializeDijkstraQueue(DijkstraMinQueue & dijkstra_queue, const std::unordered_set<MapNode *> & initialNodes) {
-    for (MapNode *node : initialNodes) {
-        dijkstra_queue.emplace(0, node);
-    }
-}
-
-void assignRemainingMapNodesToHydroNodes(DijkstraMinQueue &dijkstraMinQueue) {
-    while (!dijkstraMinQueue.empty()) {
-        auto queueTuple = dijkstraMinQueue.top();
-        dijkstraMinQueue.pop();
-        const float distance = std::get<0>(queueTuple);
-        MapNode *node = std::get<1>(queueTuple);
-
-        if (distance > node->hydroNodeDistance) {
+void assignNearbyPrimaryHydroMatches(
+    const std::vector<MapNode *> &map,
+    std::vector<DistribHydroNode> &hydroNodes,
+    std::vector<bool> &usedHydroNodes,
+    std::vector<MapNode *> &primaryNodes
+) {
+    for (MapNode *node : map) {
+        if (node->nearestHydroNode != nullptr) {
             continue;
         }
 
-        std::vector<std::tuple<MapNode *, float> > neighbors;
-        neighbors.reserve(node->edges.size());
-        for (const Edge &edge: node->edges) {
-            MapNode *neighbor = edge.otherEnd(node);
-            neighbors.emplace_back(neighbor, edge.length);
+        size_t closestHydroNodeIndex = hydroNodes.size();
+        double closestDistance = nearbyHydroMatchRadiusMeters;
+        for (size_t hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
+            if (usedHydroNodes[hydroNodeIndex]) {
+                continue;
+            }
+            const double xDistance = static_cast<double>(hydroNodes[hydroNodeIndex].x) - node->x;
+            const double yDistance = static_cast<double>(hydroNodes[hydroNodeIndex].y) - node->y;
+            const double nodeDistance = std::hypot(xDistance, yDistance);
+            if (nodeDistance <= nearbyHydroMatchRadiusMeters &&
+                (closestHydroNodeIndex == hydroNodes.size() || nodeDistance < closestDistance)) {
+                closestDistance = nodeDistance;
+                closestHydroNodeIndex = hydroNodeIndex;
+            }
+        }
+        if (closestHydroNodeIndex != hydroNodes.size()) {
+            node->nearestHydroNode = &hydroNodes[closestHydroNodeIndex];
+            node->hydroNodeDistance = 0.0f;
+            usedHydroNodes[closestHydroNodeIndex] = true;
+            primaryNodes.push_back(node);
+        }
+    }
+}
+
+std::vector<MapNode *> initializePrimaryHydroMatches(
+    const std::vector<MapNode *> &map,
+    std::vector<DistribHydroNode> &hydroNodes
+) {
+    resetHydroAssignmentState(map);
+    if (map.empty()) {
+        return {};
+    }
+
+    validateHydroAssignmentInput(map, hydroNodes);
+    std::vector<bool> usedHydroNodes(hydroNodes.size(), false);
+    std::vector<MapNode *> primaryNodes;
+    assignExactPrimaryHydroMatches(map, hydroNodes, usedHydroNodes, primaryNodes);
+    assignNearbyPrimaryHydroMatches(map, hydroNodes, usedHydroNodes, primaryNodes);
+    return primaryNodes;
+}
+
+struct DijkstraQueueEntry {
+    double distance;
+    size_t primaryOrder;
+    MapNode *node;
+    MapNode *primaryMapNode;
+};
+
+class DijkstraQueueEntryComparator {
+public:
+    bool operator()(const DijkstraQueueEntry &lhs, const DijkstraQueueEntry &rhs) const {
+        if (lhs.distance != rhs.distance) {
+            return lhs.distance > rhs.distance;
+        }
+        return lhs.primaryOrder > rhs.primaryOrder;
+    }
+};
+
+using DijkstraMinQueue = std::priority_queue<
+    DijkstraQueueEntry,
+    std::vector<DijkstraQueueEntry>,
+    DijkstraQueueEntryComparator
+>;
+
+void initializeDijkstraQueue(
+    DijkstraMinQueue &dijkstraQueue,
+    const std::vector<MapNode *> &initialNodes,
+    const std::unordered_map<MapNode *, size_t> &mapOrder
+) {
+    for (MapNode *node : initialNodes) {
+        const size_t primaryOrder = mapOrder.at(node);
+        dijkstraQueue.push({0.0, primaryOrder, node, node});
+    }
+}
+
+void assignRemainingMapNodesToHydroNodes(
+    DijkstraMinQueue &dijkstraQueue,
+    std::unordered_map<MapNode *, double> &bestDistances,
+    const std::unordered_map<MapNode *, size_t> &mapOrder
+) {
+    while (!dijkstraQueue.empty()) {
+        const DijkstraQueueEntry queueEntry = dijkstraQueue.top();
+        dijkstraQueue.pop();
+        MapNode *node = queueEntry.node;
+        const MapNode *currentPrimary = node->mapNodeSourceForSharedHydro == nullptr
+            ? node
+            : node->mapNodeSourceForSharedHydro;
+
+        if (queueEntry.distance != bestDistances.at(node) || currentPrimary != queueEntry.primaryMapNode) {
+            continue;
         }
 
-        for (auto neighbor: neighbors) {
-            MapNode *neighborNode = std::get<0>(neighbor);
-            float edgeLength = std::get<1>(neighbor);
-            float neighborDistance = distance + edgeLength;
-            if (neighborDistance < neighborNode->hydroNodeDistance) {
-                neighborNode->hydroNodeDistance = neighborDistance;
-                neighborNode->nearestHydroNode = node->nearestHydroNode;
-                dijkstraMinQueue.emplace(neighborDistance, neighborNode);
+        for (const Edge &edge : node->edges) {
+            MapNode *neighbor = edge.otherEnd(node);
+            const bool neighborIsPrimary = neighbor->nearestHydroNode != nullptr &&
+                                           neighbor->mapNodeSourceForSharedHydro == nullptr;
+            if (neighborIsPrimary) {
+                continue;
+            }
+
+            const double neighborDistance = queueEntry.distance + edge.length;
+            if (!std::isfinite(neighborDistance) ||
+                neighborDistance > std::numeric_limits<float>::max()) {
+                continue;
+            }
+
+            const double currentDistance = bestDistances.at(neighbor);
+            MapNode *neighborPrimary = neighbor->mapNodeSourceForSharedHydro;
+            const bool shorterPath = neighborDistance < currentDistance;
+            const bool equalPathWithEarlierPrimary = neighborDistance == currentDistance &&
+                neighborPrimary != nullptr &&
+                queueEntry.primaryOrder < mapOrder.at(neighborPrimary);
+            if (shorterPath || equalPathWithEarlierPrimary) {
+                bestDistances[neighbor] = neighborDistance;
+                neighbor->hydroNodeDistance = static_cast<float>(neighborDistance);
+                neighbor->nearestHydroNode = queueEntry.primaryMapNode->nearestHydroNode;
+                neighbor->mapNodeSourceForSharedHydro = queueEntry.primaryMapNode;
+                dijkstraQueue.push({neighborDistance, queueEntry.primaryOrder, neighbor, queueEntry.primaryMapNode});
             }
         }
     }
@@ -254,12 +381,34 @@ void assignRemainingMapNodesToHydroNodes(DijkstraMinQueue &dijkstraMinQueue) {
 // map node, use the Dijkstra algorithm to calculate the shortest total edge distance to one of the initially
 // assigned nodes, and copy its hydro node association
 
-void assignNearestHydroNodesByEdgeDistance(std::vector<MapNode *> &map, const std::vector<DistribHydroNode> &hydroNodes) {
-    auto initialNodes = std::unordered_set<MapNode*>();
-    initializeEachHydroNodeToNearestMapNode(map, hydroNodes, initialNodes);
-    DijkstraMinQueue dijkstraMinQueue{MinPriorityTupleComparator()};
-    initializeDijkstraQueue(dijkstraMinQueue, initialNodes);
-    assignRemainingMapNodesToHydroNodes(dijkstraMinQueue);
+void assignNearestHydroNodesByEdgeDistance(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
+    const std::vector<MapNode *> initialNodes = initializePrimaryHydroMatches(map, hydroNodes);
+    if (!map.empty() && initialNodes.empty()) {
+        throw std::runtime_error("No map node has a primary hydro match within 152.4 m.");
+    }
+
+    std::unordered_map<MapNode *, size_t> mapOrder;
+    std::unordered_map<MapNode *, double> bestDistances;
+    mapOrder.reserve(map.size());
+    bestDistances.reserve(map.size());
+    for (size_t mapNodeIndex = 0; mapNodeIndex < map.size(); ++mapNodeIndex) {
+        mapOrder.emplace(map[mapNodeIndex], mapNodeIndex);
+        bestDistances.emplace(map[mapNodeIndex], std::numeric_limits<double>::infinity());
+    }
+    for (MapNode *primaryNode : initialNodes) {
+        bestDistances[primaryNode] = 0.0;
+    }
+
+    DijkstraMinQueue dijkstraQueue;
+    initializeDijkstraQueue(dijkstraQueue, initialNodes, mapOrder);
+    assignRemainingMapNodesToHydroNodes(dijkstraQueue, bestDistances, mapOrder);
+
+    for (MapNode *node : map) {
+        if (node->nearestHydroNode == nullptr || !std::isfinite(node->hydroNodeDistance)) {
+            throw std::runtime_error("Map node " + std::to_string(node->id) +
+                                     " is unreachable from every primary hydro match.");
+        }
+    }
 }
 
 void assignNearestHydroNodes(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
@@ -1553,7 +1702,12 @@ void loadMap(
     std::unordered_set<MapNode *> protectedNodes;
     checkDisjointDistributariesAndOtherMapErrors(zeroBasedDest, recruitPoints, protectedNodes);
 
-    assignNearestHydroNodes(zeroBasedDest, hydroNodes);
+    try {
+        assignNearestHydroNodes(zeroBasedDest, hydroNodes);
+    } catch (const std::exception &error) {
+        std::cerr << "Error: Hydro node assignment failed: " << error.what() << std::endl;
+        exit(1);
+    }
 
     outputNodeCounts(zeroBasedDest, "Map");
     std::cout << "Finished loading map" << std::endl;

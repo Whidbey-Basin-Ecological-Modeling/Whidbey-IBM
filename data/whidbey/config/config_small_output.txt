@@ -1,3 +1,39 @@
+// temp
+Map nodes: 248 Boat harbor
+Map nodes: 3240 Distributary
+Map nodes: 1605 Mudflat
+Map nodes: 451 Sub-tidal flat
+Map nodes: 1221 Rock
+Map nodes: 1503 Blind channel
+Map nodes: 9280 Open water
+Map nodes: 107 Exit
+Finished loading map
+Selected run ID: 0
+Sample data will be saved to /Users/troy.frever/code/Whidbey-IBM/data/whidbey/output/output_0.nc
+Step 330: 121952 living fish; 129 exited; 303784 (177740,11267,114777) dead (mort,strand,starve)
+Step 660: 281112 living fish; 6194 exited; 931878 (548788,27456,355634) dead (mort,strand,starve)
+Step 990: 418393 living fish; 6345 exited; 1813960 (1162857,94727,556376) dead (mort,strand,starve)
+Step 1320: 146091 living fish; 29677 exited; 2446217 (1497339,135769,813109) dead (mort,strand,starve)
+Step 1650: 102744 living fish; 33962 exited; 2758978 (1671155,166938,920885) dead (mort,strand,starve)
+Step 1980: 137036 living fish; 34226 exited; 2971772 (1841752,183251,946769) dead (mort,strand,starve)
+Step 2310: 80079 living fish; 48846 exited; 3184182 (1966518,214494,1003170) dead (mort,strand,starve)
+Step 2640: 117431 living fish; 60804 exited; 3279829 (2044179,227811,1007839) dead (mort,strand,starve)
+Step 2970: 57340 living fish; 87696 exited; 3380338 (2114868,249033,1016437) dead (mort,strand,starve)
+Step 3300: 20734 living fish; 112748 exited; 3409711 (2138323,254659,1016729) dead (mort,strand,starve)
+Step 3630: 14382 living fish; 122712 exited; 3421000 (2146945,257163,1016892) dead (mort,strand,starve)
+Step 3960: 8611 living fish; 125803 exited; 3429643 (2153216,259535,1016892) dead (mort,strand,starve)
+
+Finished at step 3984
+In saveTaggedHistories
+
+Values for N: 1427, and T: 3985
+
+N: 1427,   T: 3985
+
+Finished loading all tracks
+Mon Nov 30 09:55:25 PST 2026
+// end temp
+
 Mon Nov 23 16:04:29 PST 2026
 Configuring model...
 8 hardware threads available
