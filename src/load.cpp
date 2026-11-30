@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <tuple>
 #include <algorithm>
@@ -29,8 +30,8 @@ inline float distance(float x1, float y1, float x2, float y2) {
     return sqrt(dx*dx + dy*dy);
 }
 
-constexpr double exactHydroMatchRadiusMeters = 0.5;
-constexpr double nearbyHydroMatchRadiusMeters = 152.4;
+constexpr double exactHydroMatchRadiusMeters = 1.0;
+constexpr double nearbyHydroMatchRadiusMeters = 100.0;
 
 void removeSkippedHydroNodes(std::vector<DistribHydroNode> &nodes, const std::vector<bool> &skipNode) {
     size_t retainedNodeCount = 0;
@@ -212,73 +213,97 @@ void validateHydroAssignmentInput(
     }
 }
 
+struct HydroNodeCandidate {
+    size_t hydroNodeIndex;
+    double distanceMeters;
+};
+
+std::optional<HydroNodeCandidate> findClosestHydroNodeWithinRadius(
+    const MapNode &mapNode,
+    const std::vector<DistribHydroNode> &hydroNodes,
+    double radiusMeters,
+    const std::vector<bool> *excludedHydroNodes = nullptr
+) {
+    std::optional<HydroNodeCandidate> closestCandidate;
+    for (size_t hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
+        if (excludedHydroNodes != nullptr && (*excludedHydroNodes)[hydroNodeIndex]) {
+            continue;
+        }
+
+        const double xDistance = static_cast<double>(hydroNodes[hydroNodeIndex].x) - mapNode.x;
+        const double yDistance = static_cast<double>(hydroNodes[hydroNodeIndex].y) - mapNode.y;
+        const double candidateDistanceMeters = std::hypot(xDistance, yDistance);
+        if (candidateDistanceMeters <= radiusMeters &&
+            (!closestCandidate || candidateDistanceMeters < closestCandidate->distanceMeters)) {
+            closestCandidate = HydroNodeCandidate{hydroNodeIndex, candidateDistanceMeters};
+        }
+    }
+    return closestCandidate;
+}
+
 void assignExactPrimaryHydroMatches(
     const std::vector<MapNode *> &map,
     std::vector<DistribHydroNode> &hydroNodes,
-    std::vector<bool> &usedHydroNodes,
+    std::vector<bool> &hydroNodesUsedByExactMatches,
     std::vector<MapNode *> &primaryNodes
 ) {
-    for (size_t hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
-        MapNode *closestNode = nullptr;
-        double closestDistance = exactHydroMatchRadiusMeters;
-        for (MapNode *node : map) {
-            if (node->nearestHydroNode != nullptr) {
-                continue;
-            }
-            const double xDistance = static_cast<double>(hydroNodes[hydroNodeIndex].x) - node->x;
-            const double yDistance = static_cast<double>(hydroNodes[hydroNodeIndex].y) - node->y;
-            const double nodeDistance = std::hypot(xDistance, yDistance);
-            if (nodeDistance <= exactHydroMatchRadiusMeters &&
-                (closestNode == nullptr || nodeDistance < closestDistance)) {
-                closestDistance = nodeDistance;
-                closestNode = node;
-            }
+    for (MapNode *mapNode : map) {
+        const std::optional<HydroNodeCandidate> candidate = findClosestHydroNodeWithinRadius(
+            *mapNode,
+            hydroNodes,
+            exactHydroMatchRadiusMeters
+        );
+        if (!candidate) {
+            continue;
         }
-        if (closestNode != nullptr) {
-            closestNode->nearestHydroNode = &hydroNodes[hydroNodeIndex];
-            closestNode->hydroNodeDistance = 0.0f;
-            usedHydroNodes[hydroNodeIndex] = true;
-            primaryNodes.push_back(closestNode);
-        }
+
+        mapNode->nearestHydroNode = &hydroNodes[candidate->hydroNodeIndex];
+        mapNode->hydroNodeDistance = 0.0f;
+        hydroNodesUsedByExactMatches[candidate->hydroNodeIndex] = true;
+        primaryNodes.push_back(mapNode);
     }
 }
 
 void assignNearbyPrimaryHydroMatches(
     const std::vector<MapNode *> &map,
     std::vector<DistribHydroNode> &hydroNodes,
-    std::vector<bool> &usedHydroNodes,
+    const std::vector<bool> &hydroNodesUsedByExactMatches,
     std::vector<MapNode *> &primaryNodes
 ) {
-    for (MapNode *node : map) {
-        if (node->nearestHydroNode != nullptr) {
+    std::vector<std::optional<size_t>> winningMapNodeIndices(hydroNodes.size());
+    std::vector<double> winningMapNodeDistances(hydroNodes.size(), std::numeric_limits<double>::infinity());
+
+    for (size_t mapNodeIndex = 0; mapNodeIndex < map.size(); ++mapNodeIndex) {
+        MapNode *mapNode = map[mapNodeIndex];
+        if (mapNode->nearestHydroNode != nullptr) {
             continue;
         }
 
-        size_t closestHydroNodeIndex = hydroNodes.size();
-        double closestDistance = nearbyHydroMatchRadiusMeters;
-        for (size_t hydroNodeIndex = 0; hydroNodeIndex < hydroNodes.size(); ++hydroNodeIndex) {
-            if (usedHydroNodes[hydroNodeIndex]) {
-                continue;
-            }
-            const double xDistance = static_cast<double>(hydroNodes[hydroNodeIndex].x) - node->x;
-            const double yDistance = static_cast<double>(hydroNodes[hydroNodeIndex].y) - node->y;
-            const double nodeDistance = std::hypot(xDistance, yDistance);
-            if (nodeDistance <= nearbyHydroMatchRadiusMeters &&
-                (closestHydroNodeIndex == hydroNodes.size() || nodeDistance < closestDistance)) {
-                closestDistance = nodeDistance;
-                closestHydroNodeIndex = hydroNodeIndex;
-            }
+        const std::optional<HydroNodeCandidate> candidate = findClosestHydroNodeWithinRadius(
+            *mapNode,
+            hydroNodes,
+            nearbyHydroMatchRadiusMeters,
+            &hydroNodesUsedByExactMatches
+        );
+        if (candidate && candidate->distanceMeters < winningMapNodeDistances[candidate->hydroNodeIndex]) {
+            winningMapNodeIndices[candidate->hydroNodeIndex] = mapNodeIndex;
+            winningMapNodeDistances[candidate->hydroNodeIndex] = candidate->distanceMeters;
         }
-        if (closestHydroNodeIndex != hydroNodes.size()) {
-            node->nearestHydroNode = &hydroNodes[closestHydroNodeIndex];
-            node->hydroNodeDistance = 0.0f;
-            usedHydroNodes[closestHydroNodeIndex] = true;
-            primaryNodes.push_back(node);
+    }
+
+    for (size_t hydroNodeIndex = 0; hydroNodeIndex < winningMapNodeIndices.size(); ++hydroNodeIndex) {
+        if (!winningMapNodeIndices[hydroNodeIndex]) {
+            continue;
         }
+
+        MapNode *primaryMapNode = map[*winningMapNodeIndices[hydroNodeIndex]];
+        primaryMapNode->nearestHydroNode = &hydroNodes[hydroNodeIndex];
+        primaryMapNode->hydroNodeDistance = 0.0f;
+        primaryNodes.push_back(primaryMapNode);
     }
 }
 
-std::vector<MapNode *> initializePrimaryHydroMatches(
+std::vector<MapNode *> makePrimaryHydroMatchAssignments(
     const std::vector<MapNode *> &map,
     std::vector<DistribHydroNode> &hydroNodes
 ) {
@@ -288,10 +313,10 @@ std::vector<MapNode *> initializePrimaryHydroMatches(
     }
 
     validateHydroAssignmentInput(map, hydroNodes);
-    std::vector<bool> usedHydroNodes(hydroNodes.size(), false);
+    std::vector<bool> hydroNodesUsedByExactMatches(hydroNodes.size(), false);
     std::vector<MapNode *> primaryNodes;
-    assignExactPrimaryHydroMatches(map, hydroNodes, usedHydroNodes, primaryNodes);
-    assignNearbyPrimaryHydroMatches(map, hydroNodes, usedHydroNodes, primaryNodes);
+    assignExactPrimaryHydroMatches(map, hydroNodes, hydroNodesUsedByExactMatches, primaryNodes);
+    assignNearbyPrimaryHydroMatches(map, hydroNodes, hydroNodesUsedByExactMatches, primaryNodes);
     return primaryNodes;
 }
 
@@ -377,14 +402,10 @@ void assignRemainingMapNodesToHydroNodes(
     }
 }
 
-// Identify single closest map node for each hydro node, and assign the hydro node to that map node. For each remaining
-// map node, use the Dijkstra algorithm to calculate the shortest total edge distance to one of the initially
-// assigned nodes, and copy its hydro node association
-
 void assignNearestHydroNodesByEdgeDistance(std::vector<MapNode *> &map, std::vector<DistribHydroNode> &hydroNodes) {
-    const std::vector<MapNode *> initialNodes = initializePrimaryHydroMatches(map, hydroNodes);
+    const std::vector<MapNode *> initialNodes = makePrimaryHydroMatchAssignments(map, hydroNodes);
     if (!map.empty() && initialNodes.empty()) {
-        throw std::runtime_error("No map node has a primary hydro match within 152.4 m.");
+        throw std::runtime_error("No map node has a primary hydro match within 100 m.");
     }
 
     std::unordered_map<MapNode *, size_t> mapOrder;

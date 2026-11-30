@@ -1319,34 +1319,22 @@ TEST_CASE("MapNode initializes primary hydro mapping metadata", "[load][hydro-ma
     REQUIRE(habitatNode->mapNodeSourceForSharedHydro == nullptr);
 }
 
-TEST_CASE("hydro primary matching prioritizes exact pairs and uses map order for ties", "[load][hydro-mapping]") {
+TEST_CASE("exact hydro matches may be shared and choose the nearest vector entry", "[load][hydro-mapping]") {
     MapNodesOwner map;
-    MapNode *nearMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
-    MapNode *exactMapNode = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    MapNode *firstMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *secondMapNode = addOwnedMapNode(map, 2, 1.5f, 0.0f);
     std::vector<DistribHydroNode> hydroNodes;
-    addHydroNode(hydroNodes, 900, 110.0f);
-    addHydroNode(hydroNodes, 2, 100.5f);
+    addHydroNode(hydroNodes, 900, 0.5f);
+    addHydroNode(hydroNodes, 2, -0.5f);
 
     assignNearestHydroNodes(map.nodes, hydroNodes);
 
-    REQUIRE(nearMapNode->nearestHydroNode == &hydroNodes[0]);
-    REQUIRE(exactMapNode->nearestHydroNode == &hydroNodes[1]);
-    REQUIRE(nearMapNode->mapNodeSourceForSharedHydro == nullptr);
-    REQUIRE(exactMapNode->mapNodeSourceForSharedHydro == nullptr);
-    REQUIRE(nearMapNode->hydroNodeDistance == 0.0f);
-    REQUIRE(exactMapNode->hydroNodeDistance == 0.0f);
-
-    MapNodesOwner tiedMap;
-    MapNode *firstMapNode = addOwnedMapNode(tiedMap, 1, 0.0f, 0.0f);
-    MapNode *secondMapNode = addOwnedMapNode(tiedMap, 2, 0.5f, 0.0f);
-    std::vector<DistribHydroNode> tiedHydroNodes;
-    addHydroNode(tiedHydroNodes, 700, 0.25f);
-    addHydroNode(tiedHydroNodes, 100, 0.5f);
-
-    assignNearestHydroNodes(tiedMap.nodes, tiedHydroNodes);
-
-    REQUIRE(firstMapNode->nearestHydroNode == &tiedHydroNodes[0]);
-    REQUIRE(secondMapNode->nearestHydroNode == &tiedHydroNodes[1]);
+    REQUIRE(firstMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(secondMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(firstMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(secondMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(firstMapNode->hydroNodeDistance == 0.0f);
+    REQUIRE(secondMapNode->hydroNodeDistance == 0.0f);
 
     MapNodesOwner utmMap;
     MapNode *utmMapNode = addOwnedMapNode(utmMap, 1, 5000000.0f, 5000000.0f);
@@ -1360,24 +1348,28 @@ TEST_CASE("hydro primary matching prioritizes exact pairs and uses map order for
     REQUIRE(utmMapNode->hydroNodeDistance == 0.0f);
 }
 
-TEST_CASE("near hydro matching uses nearest unused vector entry and includes its radius", "[load][hydro-mapping]") {
+TEST_CASE("exact hydro matches cannot be displaced by nearby matches", "[load][hydro-mapping]") {
     MapNodesOwner map;
-    MapNode *firstMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
-    MapNode *secondMapNode = addOwnedMapNode(map, 2, 100.0f, 0.0f);
+    MapNode *exactMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    MapNode *nearbyMapNode = addOwnedMapNode(map, 2, 30.0f, 0.0f);
+    connectMapNodes(exactMapNode, nearbyMapNode, 1.0f);
     std::vector<DistribHydroNode> hydroNodes;
     addHydroNode(hydroNodes, 900, 1.0f);
-    addHydroNode(hydroNodes, 1, 105.0f);
-    addHydroNode(hydroNodes, 700, -1.0f);
+    addHydroNode(hydroNodes, 2, 80.0f);
 
     assignNearestHydroNodes(map.nodes, hydroNodes);
 
-    REQUIRE(firstMapNode->nearestHydroNode == &hydroNodes[0]);
-    REQUIRE(secondMapNode->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(exactMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(nearbyMapNode->nearestHydroNode == &hydroNodes[1]);
+    REQUIRE(exactMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(nearbyMapNode->mapNodeSourceForSharedHydro == nullptr);
+}
 
+TEST_CASE("near hydro matching includes its 100 meter radius", "[load][hydro-mapping]") {
     MapNodesOwner boundaryMap;
     MapNode *boundaryNode = addOwnedMapNode(boundaryMap, 1, 0.0f, 0.0f);
     std::vector<DistribHydroNode> boundaryHydroNodes;
-    addHydroNode(boundaryHydroNodes, 42, 152.4f);
+    addHydroNode(boundaryHydroNodes, 42, 100.0f);
 
     assignNearestHydroNodes(boundaryMap.nodes, boundaryHydroNodes);
 
@@ -1387,10 +1379,74 @@ TEST_CASE("near hydro matching uses nearest unused vector entry and includes its
     MapNode *outsideNode = addOwnedMapNode(outsideMap, 1, 0.0f, 0.0f);
     std::vector<DistribHydroNode> outsideHydroNodes;
     addHydroNode(outsideHydroNodes, 42,
-                 std::nextafter(152.4f, std::numeric_limits<float>::infinity()));
+                 std::nextafter(100.0f, std::numeric_limits<float>::infinity()));
 
     REQUIRE_THROWS_AS(assignNearestHydroNodes(outsideMap.nodes, outsideHydroNodes), std::runtime_error);
     REQUIRE(outsideNode->nearestHydroNode == nullptr);
+}
+
+TEST_CASE("near hydro ties choose the earliest hydro vector entry", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *mapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 900, 2.0f);
+    addHydroNode(hydroNodes, 2, -2.0f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(mapNode->nearestHydroNode == &hydroNodes[0]);
+}
+
+TEST_CASE("near hydro competition chooses the closest map node even when visited later", "[load][hydro-mapping]") {
+    MapNodesOwner map;
+    MapNode *fartherMapNode = addOwnedMapNode(map, 1, 15.0f, 0.0f);
+    MapNode *closerMapNode = addOwnedMapNode(map, 2, 5.0f, 0.0f);
+    connectMapNodes(fartherMapNode, closerMapNode, 2.0f);
+    std::vector<DistribHydroNode> hydroNodes;
+    addHydroNode(hydroNodes, 100, 0.0f);
+
+    assignNearestHydroNodes(map.nodes, hydroNodes);
+
+    REQUIRE(closerMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(closerMapNode->mapNodeSourceForSharedHydro == nullptr);
+    REQUIRE(fartherMapNode->nearestHydroNode == &hydroNodes[0]);
+    REQUIRE(fartherMapNode->mapNodeSourceForSharedHydro == closerMapNode);
+    REQUIRE(fartherMapNode->hydroNodeDistance == 2.0f);
+}
+
+TEST_CASE("near hydro ties preserve map order and losing nodes do not retry", "[load][hydro-mapping]") {
+    SECTION("equal candidate distances preserve map order") {
+        MapNodesOwner map;
+        MapNode *firstMapNode = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        MapNode *secondMapNode = addOwnedMapNode(map, 2, 10.0f, 0.0f);
+        connectMapNodes(firstMapNode, secondMapNode, 1.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 100, 5.0f);
+
+        assignNearestHydroNodes(map.nodes, hydroNodes);
+
+        REQUIRE(firstMapNode->mapNodeSourceForSharedHydro == nullptr);
+        REQUIRE(secondMapNode->mapNodeSourceForSharedHydro == firstMapNode);
+        REQUIRE(secondMapNode->nearestHydroNode == &hydroNodes[0]);
+    }
+
+    SECTION("losing map node does not select its second-closest hydro") {
+        MapNodesOwner map;
+        MapNode *winner = addOwnedMapNode(map, 1, 0.0f, 0.0f);
+        MapNode *loser = addOwnedMapNode(map, 2, 10.0f, 0.0f);
+        connectMapNodes(winner, loser, 2.0f);
+        std::vector<DistribHydroNode> hydroNodes;
+        addHydroNode(hydroNodes, 200, 20.0f);
+        addHydroNode(hydroNodes, 100, 4.0f);
+
+        assignNearestHydroNodes(map.nodes, hydroNodes);
+
+        REQUIRE(winner->nearestHydroNode == &hydroNodes[1]);
+        REQUIRE(winner->mapNodeSourceForSharedHydro == nullptr);
+        REQUIRE(loser->nearestHydroNode == &hydroNodes[1]);
+        REQUIRE(loser->mapNodeSourceForSharedHydro == winner);
+        REQUIRE(loser->nearestHydroNode != &hydroNodes[0]);
+    }
 }
 
 TEST_CASE("secondary hydro matches follow the shortest graph distance", "[load][hydro-mapping]") {
